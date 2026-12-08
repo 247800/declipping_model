@@ -19,9 +19,7 @@ def prepare_unet_input(x):
     return center_crop_1d(x, target_length)
 
 class DoubleConv1D(nn.Module):
-    """
-    One contracting-path block of the U-Net
-    """
+    """ One contracting-path block of the U-Net """
     def __init__(self, in_channels, out_channels):
         super().__init__()
         self.layers = nn.Sequential(
@@ -48,9 +46,7 @@ class DoubleConv1D(nn.Module):
         return self.layers(x)
 
 class UpBlock1D(nn.Module):
-    """
-    One expansive-path block of the U-Net
-    """
+    """ One expansive-path block of the U-Net """
     def __init__(self, in_channels, skip_channels, out_channels):
         super().__init__()
         self.upconv = nn.ConvTranspose1d(
