@@ -8,7 +8,6 @@ from utils.loss import total_loss
 from utils import callback as cb
 from utils.masking import apply_mask
 from torchmetrics.functional.audio import signal_noise_ratio
-import torch.nn as nn
 
 
 @torch.no_grad()
@@ -35,12 +34,12 @@ def evaluate(model, test_dataloader, threshold, device):
         model.train(was_training)
 
 
-def homogeneity_error(model: nn.Module, y: torch.Tensor, gains=(0.1, 0.5, 2.0, 10.0)) -> dict:
+def homogeneity_error(model, y, gains=(0.1, 0.5, 2.0, 10.0)):
     errs = {}
     with torch.no_grad():
-        fy = model(y)
+        x_hat = model(y)
         for g in gains:
-            ref = g * fy
+            ref = g * x_hat
             errs[g] = ((model(g * y) - ref).norm() / ref.norm()).item()
     return errs
 
@@ -49,7 +48,7 @@ def main():
     project_dir = Path(__file__).resolve().parent
     run_name, uuid_code, paths = cb.create_run_dirs(
         root=project_dir / "exports_train",
-        label="unet2-lrl_lw01_mc-sum_ei-mean", # adjust the label to the specific run
+        label="unet2_rl_lw01", # adjust the label to the specific run
     )
     json_dir = paths["metadata"]
     checkpoint_dir = paths["checkpoints"]
@@ -115,17 +114,18 @@ def main():
     model = DeclippingUNet().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 
-    run = cb.wb_run(run_name, learning_rate, epochs, batch_size, threshold, lambda_weight, gmin, gmax, dataset, logs_dir)  # project="declipping-unet-train", job_type="training"
+    run = cb.wb_run(run_name, learning_rate, epochs, batch_size, threshold, lambda_weight, gmin, gmax, dataset, logs_dir)
     cb.save_json(json_dir / "train_files.json", dataset.files)
     cb.save_json(json_dir / "test_files.json", test_dataset.files)
 
+    # evaluate model while training for faster verification of SNR improvement
     model.eval()
     test_input = prepare_unet_input(0.1 * torch.randn(2, 22050, device=device))
     errs = homogeneity_error(model, test_input)
     print("[model] homogeneity rel. error: " + "  ".join(f"g={g}: {e:.1e}" for g, e in errs.items()))
 
     global_step = 0
-    detach_ei = True
+    detach_ei = True  # apply stop-gradient in equivariance loss
     best_loss = float("inf")
     best_delta = float("-inf")
 
@@ -143,11 +143,11 @@ def main():
         n_batches = 0
 
         for x in dataloader:
-            x = x.to(device, non_blocking=True)
+            x = x.to(device, non_blocking=True)   # clean reference
             x = prepare_unet_input(x)
-            y = torch.clamp(x, -threshold, threshold).to(device)
+            y = torch.clamp(x, -threshold, threshold).to(device)  # clipped input
             optimizer.zero_grad()
-            x_hat = model(y)
+            x_hat = model(y)  # estimation
 
             loss, loss_mc, loss_ei = total_loss(
                 x_hat=x_hat,
@@ -174,7 +174,7 @@ def main():
 
             if global_step == 1:
                 cb.export_audio(paths["original"], x[0],sample_rate, epoch, global_step, uuid_code,"original")
-                # cb.export_audio(paths["clipped"], y[0], sample_rate, epoch, global_step, uuid_code, "clipped")
+                cb.export_audio(paths["clipped"], y[0], sample_rate, epoch, global_step, uuid_code, "clipped")
                 cb.export_audio(paths["reconstructed"], x_hat[0], sample_rate, epoch, global_step, uuid_code, "reconstructed")
 
         avg_loss = sum_loss / n_batches
@@ -231,7 +231,7 @@ def main():
 
         if epoch % 10 == 0:
             cb.export_audio(paths["original"], x[0], sample_rate, epoch, global_step, uuid_code, "original")
-            # cb.export_audio(paths["clipped"], y[0], sample_rate, epoch, global_step, uuid_code, "clipped")
+            cb.export_audio(paths["clipped"], y[0], sample_rate, epoch, global_step, uuid_code, "clipped")
             cb.export_audio(paths["reconstructed"], x_hat[0], sample_rate, epoch, global_step, uuid_code,"reconstructed")
             torch.save(checkpoint, os.path.join(checkpoint_dir, f"{run.name}_{run.id}_epoch{epoch:03d}.pt"))
 
