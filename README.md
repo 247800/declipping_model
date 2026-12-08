@@ -4,7 +4,7 @@ Welcome to the repositary of my semestral thesis project, which deals with self-
 > PODESTÁTOVÁ, Věra. Restoration of the saturated signal using self-supervised learning. Online, semestral Thesis. Michal ŠVENTO (supervisor). Brno: Brno University of Technology, Faculty of Electrical Engineering and Communication, 2026. Available at: https://www.vut.cz/en/students/final-thesis/detail/179816.
 
 ## Setup
-This code was tested with Python 3.12 and PyTorch 2.13.
+This code was tested with Python 3.13 and PyTorch 2.14.
 To install the requirements:
 ```
 pip install -r requirements.txt
