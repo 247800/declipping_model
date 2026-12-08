@@ -6,12 +6,13 @@ import re
 from datetime import datetime
 import json
 import math
+import numpy as np
+import pandas as pd
 
 
 def create_run_dirs(root, label, uuid_code, thresholds):
     """
-    Create exclusive directory for one testing run.
-    Label refers to dataset used for testing.
+    Create exclusive directory for one testing run. Label refers to dataset used for testing.
     Uuid code is passed from corresponding training run to identify checkpoint version.
     """
     thresholds = list(thresholds)
@@ -39,7 +40,22 @@ def create_run_dirs(root, label, uuid_code, thresholds):
         paths[name].mkdir()
 
     paths["checkpoints"] = {}
-    for checkpoint_name in ("best", "last", "final"):
+    for checkpoint_name in (
+            "best-avg",
+            "best-delta",
+            "last",
+            "final",
+            "epoch010",
+            "epoch020",
+            "epoch030",
+            "epoch040",
+            "epoch050",
+            "epoch060",
+            "epoch070",
+            "epoch080",
+            "epoch090",
+            "epoch100",
+    ):
         checkpoint_paths = {}
         paths["checkpoints"][checkpoint_name] = checkpoint_paths
 
@@ -77,60 +93,94 @@ def wb_run_test(run_name, batch_size, thresholds, dataset, logs_dir):
         config={
             "batch_size": batch_size,
             "thresholds": thresholds,
-            # "lambda_weight": lambda_weight,
-            # "g_min": gmin,
-            # "g_max": gmax,
             "num_segments": len(dataset),
             "split_seed": dataset.seed,
             "torch_seed": 0,
         },
     )
-    run.define_metric("step")
-    run.define_metric("threshold")
-    run.define_metric("test/step_*", step_metric="step")
-    run.define_metric("test/threshold_*", step_metric="threshold")
     return run
 
-def wb_log_step(run, loss, loss_mc, loss_ei, step):
-    """
-    Log loss for one step within one threshold.
-    """
-    run.log({
-        "step": step,
-        "test/step_loss": loss,
-        "test/step_loss_mc": loss_mc,
-        "test/step_loss_ei": loss_ei,
-    })
+def thr_tag(threshold):
+    return f"thr_{str(threshold).replace('.', 'p')}"
 
-def wb_log_avg(run, threshold, avg_loss, avg_mc, avg_ei, step):
-    """
-    Log average loss for one threshold within one checkpoint.
-    """
-    run.log({
-        "threshold": threshold,
-        "step": step,
-        "test/loss": avg_loss,
-        "test/loss_mc": avg_mc,
-        "test/loss_ei": avg_ei,
-    })
+class EvalRecorder:
+    """Collect per-batch curves and per-(checkpoint, threshold) averages."""
+    def __init__(self, csv_path):
+        self.csv_path = Path(csv_path)
+        self.rows = []      # one row per (checkpoint, threshold)
+        self.curves = {}    # (metric, threshold) -> {checkpoint: [values per batch]}
 
-def export_audio(output_dir, wf, sr, threshold, step, uuid_code, name="reconstructed"):
-    if wf.ndim != 2:
-        raise ValueError("Expected waveform with shape [channels, samples].")
+    def add(self, checkpoint, epoch, threshold, batch_metrics, extra=None):
+        """batch_metrics: dict metric_name -> list of per-batch values."""
+        for metric, values in batch_metrics.items():
+            self.curves.setdefault((metric, threshold), {})[checkpoint] = list(values)
+        row = {"checkpoint": checkpoint, "epoch": epoch, "threshold": threshold}
+        row.update(extra or {})
+        for metric, values in batch_metrics.items():
+            row[metric] = float(np.mean(values))
+        self.rows.append(row)
+        self.to_dataframe().to_csv(self.csv_path, index=False, encoding="utf-8")
+
+    def to_dataframe(self):
+        return pd.DataFrame(self.rows)
+
+    def log_to_wandb(self, run):
+        df = self.to_dataframe()
+        payload = {"results/table": wandb.Table(dataframe=df)}
+
+        metrics = sorted({m for m, _ in self.curves})
+        thresholds = sorted({t for _, t in self.curves})
+
+        for metric in metrics:
+            for thr in thresholds:
+                per_ckpt = self.curves.get((metric, thr))
+                if not per_ckpt:
+                    continue
+                keys = list(per_ckpt.keys())
+                n = min(len(v) for v in per_ckpt.values())
+                xs = list(range(n))
+                ys = [per_ckpt[k][:n] for k in keys]
+                payload[f"{metric}/{thr_tag(thr)}"] = wandb.plot.line_series(
+                    xs=xs, ys=ys, keys=keys,
+                    title=f"{metric} | threshold {thr}", xname="batch")
+
+                # Average per checkpoint as a bar chart
+                sub = df[df["threshold"] == thr][["checkpoint", metric]]
+                tbl = wandb.Table(dataframe=sub)
+                payload[f"{metric}_avg/{thr_tag(thr)}"] = wandb.plot.bar(
+                    tbl, "checkpoint", metric,
+                    title=f"avg {metric} | threshold {thr}")
+
+        run.log(payload)
+        art = wandb.Artifact(f"{run.name}-results", type="test-results")
+        art.add_file(str(self.csv_path))
+        run.log_artifact(art)
+
+
+def export_audio(output_dir, wf, sr, threshold, ckpt, uuid_code, name="reconstructed"):
+    if wf.ndim == 1:
+        wf = wf.unsqueeze(0)
+    elif wf.ndim != 2:
+        raise ValueError("Expected waveform with shape [samples] or [channels, samples], got {tuple(wf.shape)}.")
 
     audio = wf.detach().to(device="cpu", dtype=torch.float32)
-
     if not torch.isfinite(audio).all().item():
         raise ValueError("Cannot export non-finite audio samples.")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    filename = (f"{uuid_code}_threshold{threshold:03d}_step{step:03d}_{name}.wav")
+
+    filename = (f"{uuid_code}_ckpt{ckpt}_threshold{threshold}_{name}.wav")
     path = output_dir / filename
 
-    # Exclusive mode protects existing files even inside the same run
     with path.open("xb") as stream:
-        sf.write(stream, audio.transpose(0, 1).numpy(), sr, format="WAV", subtype="FLOAT")
+        sf.write(
+            stream,
+            audio.transpose(0, 1).numpy(),
+            sr,
+            format="WAV",
+            subtype="FLOAT"
+        )
 
     print(f"Audio exported: {path}")
     return path
@@ -138,4 +188,5 @@ def export_audio(output_dir, wf, sr, threshold, step, uuid_code, name="reconstru
 def save_json(path, data):
     with Path(path).open("w", encoding="utf-8") as stream:
         json.dump(data, stream, indent=2, ensure_ascii=False)
+
 

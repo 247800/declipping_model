@@ -1,6 +1,6 @@
 import torch
 from torch.utils.data import DataLoader
-from dataset import AudioDataset # dataset.py ted vraci tenzor tvaru [n_segments, n_samples] namisto [1, n_samples]
+from dataset import AudioDataset
 from unet import DeclippingUNet, center_crop_1d, prepare_unet_input
 from pathlib import Path
 
@@ -11,7 +11,6 @@ def measurement_consistency_loss(x_hat, y, threshold):
     cond_mask = (y.abs() < threshold) | (torch.sign(y) * x_hat < threshold)
     h = torch.where(cond_mask, y - x_hat, torch.zeros_like(y))
     return torch.sum(h ** 2)
-    # return torch.mean(h ** 2)
 
 
 def equivariance_loss(x_hat, model, threshold, g_min = 0.1, g_max = 2.0, detach_ei=False):
@@ -19,17 +18,13 @@ def equivariance_loss(x_hat, model, threshold, g_min = 0.1, g_max = 2.0, detach_
     g = torch.empty(g_shape, device=x_hat.device, dtype=x_hat.dtype).uniform_(g_min, g_max)
     gx_hat = g * x_hat
 
-    if detach_ei:
+    if detach_ei:  # stop-gradient on loss_ei target
         gx_hat = gx_hat.detach()
 
     gx_hat = prepare_unet_input(gx_hat)
     y_g = torch.clamp(gx_hat, -threshold, threshold)
     gx_hat_reconstructed = model(y_g)
-    gx_hat = center_crop_1d(
-        gx_hat,
-        gx_hat_reconstructed.size(-1),
-    )
-    # return torch.mean((gx_hat - gx_hat_reconstructed) ** 2)
+    gx_hat = center_crop_1d(gx_hat, gx_hat_reconstructed.size(-1))
     return torch.sum((gx_hat - gx_hat_reconstructed) ** 2)
 
 def total_loss(x_hat, y, model, threshold, g_min=0.1, g_max=2.0, lambda_w=1.0, detach_ei=False):
@@ -47,7 +42,6 @@ def total_loss(x_hat, y, model, threshold, g_min=0.1, g_max=2.0, lambda_w=1.0, d
         detach_ei=detach_ei,
     )
     return L_mc + lambda_w * L_ei, L_mc, L_ei
-
 
 
 if __name__ == "__main__":

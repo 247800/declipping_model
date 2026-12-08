@@ -6,6 +6,7 @@ from torch import nn
 import random
 import soundfile as sf
 from pathlib import Path
+import json
 
 class AudioDataset(Dataset):
     """
@@ -13,7 +14,8 @@ class AudioDataset(Dataset):
     Split files into training and testing subsets.
     Preload retained mono segments into self.data [N, seg_len].
     Store aligned metadata in self.df: index, file_name, startframe.
-    Optionally keep only segments containing at least one sample that reaches or exceeds clipping threshold.
+    Optionally keep only segments containing at least one sample
+    that reaches or exceeds clipping threshold.
     Zero-pad the final incomplete segment of each file.
     """
     def __init__(
@@ -27,7 +29,7 @@ class AudioDataset(Dataset):
         train=True,
         ds_percent=80,
         seed=42,
-
+        files_json=None,
     ):
         super(AudioDataset, self).__init__()
 
@@ -51,7 +53,7 @@ class AudioDataset(Dataset):
         self.filter_unsaturated = filter_unsaturated
         self.train = train
 
-        if not 0 < ds_percent < 100:
+        if files_json is None and not 0 < ds_percent < 100:
             raise ValueError("ds_percent must be between 0 and 100, exclusive.")
 
         self.ds_percent = ds_percent
@@ -69,24 +71,69 @@ class AudioDataset(Dataset):
 
         random.Random(self.seed).shuffle(files)
 
-        # Calculate train/test subset sizes from the complete dataset
         self.files_total = len(files)
-        dataset_idx = int(self.files_total * (self.ds_percent / 100))
-        test_files_count = self.files_total - dataset_idx
+        self.files_json = files_json
 
-        if not 0 < dataset_idx < self.files_total:
-            raise ValueError(
-                f"Cannot create non-empty train/test subsets from "
-                f"{self.files_total} files with ds_percent={self.ds_percent}."
-                f"Calculated split: {dataset_idx} training files and "
-                f"{test_files_count} test files."
-            )
+        if files_json is not None:
+            # Match exact basenames; ignore machine-specific directory prefixes
+            with open(files_json, "r", encoding="utf-8-sig") as json_file:
+                requested_paths = json.load(json_file)
 
-        # create train/test subset
-        if self.train:
-            self.files = files[:dataset_idx]  # First part of the dataset for training
+            if not isinstance(requested_paths, list) or not requested_paths:
+                raise ValueError("JSON must contain a non-empty list of WAV paths or names.")
+
+            requested_names = set()
+            for entry in requested_paths:
+                if not isinstance(entry, str) or not entry.strip():
+                    raise ValueError("Every JSON entry must be a non-empty string.")
+                name = entry.replace("\\", "/").rsplit("/", 1)[-1]
+                if not name.lower().endswith(".wav"):
+                    raise ValueError(f"JSON entry is not a WAV file: {entry!r}")
+                if name in requested_names:
+                    raise ValueError(f"Duplicate filename in JSON: {name!r}")
+                requested_names.add(name)
+
+            files_by_name = {}
+            for audio_file in files:
+                files_by_name.setdefault(os.path.basename(audio_file), []).append(audio_file)
+
+            missing = sorted(requested_names - files_by_name.keys())
+            ambiguous = {
+                name: files_by_name[name]
+                for name in sorted(requested_names)
+                if len(files_by_name.get(name, [])) > 1
+            }
+            errors = []
+            if missing:
+                errors.append("Files listed in JSON were not found:\n" + "\n".join(missing))
+            if ambiguous:
+                errors.append(
+                    "Multiple local files match the same filename:\n"
+                    + "\n".join(f"{name}: {paths}" for name, paths in ambiguous.items())
+                )
+            if errors:
+                raise ValueError("\n\n".join(errors))
+
+            # The JSON defines the complete subset
+            self.files = [audio_file for audio_file in files if os.path.basename(audio_file) in requested_names]
         else:
-            self.files = files[dataset_idx:]
+            random.Random(self.seed).shuffle(files)
+
+            # Calculate train/test subset sizes from the complete dataset.
+            dataset_idx = int(self.files_total * (self.ds_percent / 100))
+            test_files_count = self.files_total - dataset_idx
+
+            if not 0 < dataset_idx < self.files_total:
+                raise ValueError(
+                    f"Cannot create non-empty train/test subsets from "
+                    f"{self.files_total} files with ds_percent={self.ds_percent}."
+                    f"Calculated split: {dataset_idx} training files and {test_files_count} test files."
+                )
+
+            if self.train:
+                self.files = files[:dataset_idx]
+            else:
+                self.files = files[dataset_idx:]
 
         if not self.mono:
             raise ValueError("Output shape [N, seg_len] requires mono=True.")
@@ -117,11 +164,8 @@ class AudioDataset(Dataset):
                         self.discarded_segments += 1
                         continue
 
-                # zero-pad incomplete segments
-                if segment.numel() < self.seg_len:
-                    segment = nn.functional.pad(
-                        segment, (0, self.seg_len - segment.numel())
-                    )
+                if segment.numel() < self.seg_len:    # zero-pad incomplete segments
+                    segment = nn.functional.pad(segment, (0, self.seg_len - segment.numel()))
 
                 index = len(segment_tensors)
                 segment_tensors.append(segment.clone())  # copy segment into segment_tensors
@@ -138,12 +182,8 @@ class AudioDataset(Dataset):
             if segment_tensors
             else torch.empty((0, self.seg_len), dtype=torch.float32)
         )
-        self.df = pd.DataFrame(
-            metadata, columns=["index", "file_name", "startframe"]
-        )
-        self._segment_indices = {
-            key: index for index, key in enumerate(self.segments)
-        }
+        self.df = pd.DataFrame(metadata, columns=["index", "file_name", "startframe"])
+        self._segment_indices = {key: index for index, key in enumerate(self.segments)}
 
     def load_segment(self, audio_file, start_sample):
         index = self._segment_indices[(audio_file, start_sample)]
@@ -157,7 +197,10 @@ class AudioDataset(Dataset):
         print(f"Mono:                   {self.mono}")
         print(f"Clipping threshold:     {self.clipping_threshold}")
         print(f"Total files:            {self.files_total}")
-        print(f"Training split (%):     {self.ds_percent}")
+        if self.files_json is None:
+            print(f"Training split (%):     {self.ds_percent}")
+        else:
+            print(f"File selection JSON:    {self.files_json}")
         print(f"Subset:                 {'train' if self.train else 'test'}")
         print(f"Files in subset:        {len(self.files)}")
         print(f"Filter unsaturated:     {self.filter_unsaturated}")
@@ -187,7 +230,7 @@ if __name__ == "__main__":
         filter_unsaturated=True,
         train=True,
         ds_percent=75,
-
+        files_json=train_files_json,
     )
     dataset.print_params()
     print(f"Data tensor shape:      {dataset.data.shape}")
